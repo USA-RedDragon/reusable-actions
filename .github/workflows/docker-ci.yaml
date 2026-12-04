@@ -59,7 +59,7 @@ on:
 
 jobs:
   docker-runners:
-    uses: USA-RedDragon/reusable-actions/.github/workflows/docker-runners.yaml@v2.0.37
+    uses: USA-RedDragon/reusable-actions/.github/workflows/docker-runners.yaml@e39f3bf1047c0be950a2a832406f86d9138f1932
     if: ${{ inputs.qemu-arm64 == false }}
     with:
       image-name: ${{ inputs.image-name }}
