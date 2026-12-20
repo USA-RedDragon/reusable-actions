@@ -8,6 +8,7 @@ Called with `uses:` at the job level. These live in `.github/workflows/`.
 
 - `docker-ci.yaml` - Docker Build and optional push to GHCR
 - `goreleaser.yaml` - Release a new version of a Go project using [goreleaser](https://goreleaser.com/)
+- `grype.yaml` - Scan the repository and optionally a registry image for fixable vulnerabilities
 - `configulator-docs.yaml` - Regenerate configulator docs and commit them from a job that runs no repository code
 - `coverage.yaml` - Coverage badge, baseline and comment, committed from a job that runs no repository code
 - `docgen.yaml` - Fill the [docgen](https://github.com/USA-RedDragon/docgen) markers and diagrams, and commit them from a job that runs no repository code
@@ -17,6 +18,35 @@ jobs:
   release:
     uses: USA-RedDragon/reusable-actions/.github/workflows/goreleaser.yaml@v2
 ```
+
+### Grype vulnerability scans
+
+`grype.yaml` scans the checked-out repository and, if `image` is supplied, a
+registry image. Use an immutable `image@sha256:…` reference and set `platforms`
+to a comma-separated list when scanning a multi-platform image. The workflow
+runs Grype from a digest-pinned container. It reports fixable findings, and a
+fixable finding at `fail-on` or above fails CI (`critical` by default). Put
+intentional exceptions in the repository-root `.grype.yaml`.
+
+`docker-ci.yaml` scans the repository and all built platforms, including PR
+builds that do not publish. It scans pushed manifests by their build digest
+and unpublished builds from OCI archives. `scan` accepts `'true'` or `'false'`;
+if omitted, the deprecated `trivy` setting still applies (default `'true'`).
+Set `security-category` to different values for separate builds of the same
+image in one workflow run.
+
+`goreleaser.yaml` gates the release on the repository scan, then scans published
+image digests from GoReleaser's `artifacts.json` or from the beta pushes. Pass
+`dist` if your GoReleaser configuration uses a directory other than `dist`.
+Non-publishing GoReleaser snapshots only get the directory scan. If your release
+workflow only runs on pushes or tags, call `grype.yaml` from a `pull_request`
+workflow too to enforce the directory gate there.
+
+Grant `contents: read`, `packages: read`, and `security-events: write` to the
+caller job for standalone scans. Docker and GoReleaser scans inherit the
+calling job's permissions; add `security-events: write` there to upload to
+GitHub Security. SARIF upload is best-effort when the repository or its token
+cannot accept results. The scan gate still runs and appears in the job summary.
 
 ### configulator-docs workflow
 
