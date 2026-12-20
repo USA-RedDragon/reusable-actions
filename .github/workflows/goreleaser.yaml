@@ -17,6 +17,14 @@ on:
         type: boolean
         description: Whether to set up Node.js
         default: false
+      fail-on:
+        type: string
+        description: Minimum fixable vulnerability severity that fails CI
+        default: critical
+      dist:
+        type: string
+        description: GoReleaser dist directory containing artifacts.json
+        default: dist
       run-before:
         type: string
         description: Command to run before the release
@@ -28,47 +36,56 @@ on:
         description: GitHub token
 
 jobs:
+  grype-dir:
+    uses: ./.github/workflows/grype-scan.yaml
+    with:
+      fail-on: ${{ inputs.fail-on }}
+      security-category: grype-goreleaser
+
   goreleaser:
+    needs: grype-dir
     runs-on: ubuntu-22.04
+    outputs:
+      images: ${{ steps.published.outputs.images || steps.beta.outputs.images }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
 
       - name: Use Node.js
         if: inputs.setup-node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: .node-version
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.token }}
+          password: ${{ secrets.token || github.token }}
 
       - name: Log in to Docker Hub
         if: ${{ inputs.docker-hub-username != '' }}
-        uses: docker/login-action@v1
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ inputs.docker-hub-username }}
           password: ${{ secrets.docker-hub-password }}
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
         with:
           image: mirror.gcr.io/tonistiigi/binfmt:latest
 
@@ -79,22 +96,75 @@ jobs:
       - run: go generate ./...
 
       - name: Release
-        uses: goreleaser/goreleaser-action@v7
+        uses: goreleaser/goreleaser-action@1a80836c5c9d9e5755a25cb59ec6f45a3b5f41a8 # v7.2.1
         with:
           version: '~> v2'
           args: release --clean ${{ inputs.beta && '--snapshot' || '' }} ${{ inputs.extra-args }}
         env:
-          GITHUB_TOKEN: ${{ secrets.github_token }}
+          GITHUB_TOKEN: ${{ secrets.token || github.token }}
+
+      - name: Collect published release image digests
+        if: ${{ !inputs.beta }}
+        id: published
+        shell: bash
+        env:
+          DIST: ${{ inputs.dist }}
+        run: |
+          images=$(jq -c '
+            [ .[]
+              | select(.type == "Published Docker Image" or .type == "Docker Image" or .type == "Docker Manifest")
+              | select(.extra.Digest? | strings | test("^sha256:[a-f0-9]{64}$"))
+              | (.name | sub(":([^/:]+)$"; "")) as $repo
+              | {
+                  repo: $repo,
+                  digest: .extra.Digest,
+                  platform: (if .goarch then ((.goos // "linux") + "/" + .goarch +
+                    (if .goarm then "/v" + .goarm else "" end)) else "" end)
+                }
+            ] | unique_by(.repo, .digest) | .[]
+          ' "$DIST/artifacts.json")
+          scans=()
+          if [[ -n "$images" ]]; then
+            while IFS= read -r image; do
+              repo=$(jq -r '.repo' <<< "$image")
+              digest=$(jq -r '.digest' <<< "$image")
+              platform=$(jq -r '.platform' <<< "$image")
+              manifest=$(docker buildx imagetools inspect --raw "$repo@$digest")
+              rows=$(jq -c --arg repo "$repo" --arg digest "$digest" --arg platform "$platform" '
+                if .manifests then
+                  .manifests[] | select(.platform.os and .platform.architecture and .platform.os != "unknown")
+                  | {digest, platform: ([.platform.os, .platform.architecture, .platform.variant] | map(select(.)) | join("/"))}
+                else {digest: $digest, platform: $platform} end
+                | {image: ($repo + "@" + .digest), platform, category: ($repo + (if .platform == "" then "" else "-" + .platform end))}
+              ' <<< "$manifest")
+              if [[ -z "$rows" ]]; then
+                echo "::error::Could not resolve platforms for $repo@$digest"
+                exit 1
+              fi
+              scans+=("$rows")
+            done <<< "$images"
+          fi
+          result=$(printf '%s\n' "${scans[@]}" | jq -cs '
+            unique_by(.image) | group_by(.category) | map(if length > 1 then
+              to_entries | map(.value + {category: (.value.category + "-" + (.key | tostring))})
+            else . end) | flatten
+          ')
+          echo "images=$result" >> "$GITHUB_OUTPUT"
 
       - name: Push beta image
         if: inputs.beta
+        id: beta
+        shell: bash
         run: |
           export REPO="$(tr '[[:upper:]]' '[[:lower:]]' <<< "ghcr.io/$GITHUB_REPOSITORY")"
           IMAGES=()
+          SCAN_IMAGES=()
           while read -r SOURCE DEST; do
             docker tag "$SOURCE" "$DEST"
-            docker push "$DEST"
+            result=$(docker push "$DEST" | tee /dev/stderr)
+            digest=$(grep -oE 'digest: sha256:[a-f0-9]{64}' <<< "$result" | cut -d ' ' -f2)
             IMAGES+=("$DEST")
+            SCAN_IMAGES+=("$(jq -nc --arg image "$REPO@$digest" --arg category "$DEST" '{image: $image, category: $category}')")
           done \
             < <(docker image ls --format=json | \
               yq --input-format=json --output-format=tsv '
@@ -111,3 +181,18 @@ jobs:
           fi
           docker manifest create "$REPO:beta" "${IMAGES[@]}"
           docker manifest push "$REPO:beta"
+          echo "images=$(printf '%s\n' "${SCAN_IMAGES[@]}" | jq -cs .)" >> "$GITHUB_OUTPUT"
+
+  grype-image:
+    needs: goreleaser
+    if: needs.goreleaser.outputs.images != '' && needs.goreleaser.outputs.images != '[]'
+    uses: ./.github/workflows/grype-scan.yaml
+    with:
+      images: ${{ needs.goreleaser.outputs.images }}
+      scan-dir: false
+      fail-on: ${{ inputs.fail-on }}
+      security-category: grype-goreleaser
+      docker-hub-username: ${{ inputs.docker-hub-username }}
+    secrets:
+      registry-token: ${{ secrets.token || github.token }}
+      docker-hub-password: ${{ secrets.docker-hub-password }}
