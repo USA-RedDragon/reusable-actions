@@ -1,11 +1,23 @@
-name: Docker QEMU
+name: Docker runners
 
 on:
   workflow_call:
     inputs:
       image-name:
         type: string
+        default: ${{ github.repository }}
         description: Short name of the image, defaults to the repo name
+      scan:
+        type: string
+        description: Run Grype on repository and image (overrides the trivy alias)
+      trivy:
+        type: string
+        description: Deprecated alias for scan
+        default: 'true'
+      fail-on:
+        type: string
+        description: Minimum fixable vulnerability severity that fails CI
+        default: critical
       security-category:
         type: string
       push:
@@ -19,6 +31,7 @@ on:
         description: Dockerfile path
       platforms:
         type: string
+        default: linux/amd64,linux/arm64
         description: Platforms to build
       build-args:
         type: string
@@ -46,26 +59,16 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       platforms: ${{ steps.platforms.outputs.platforms }}
+      archive: ${{ steps.platforms.outputs.archive }}
     steps:
       - id: platforms
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+          IMAGE_NAME: ${{ inputs.image-name }}
         run: |
-          platforms="${{ inputs.platforms }}"
-          platforms=(${platforms//,/ })
-          platformsJSON='['
-
-          if [[ ${#platforms[@]} -gt 0 ]]; then
-            for platform in "${platforms[@]}"; do
-              platformsJSON+='"'
-              platformsJSON+="$platform"
-              platformsJSON+='"'
-              if [[ "$platform" != "${platforms[-1]}" ]]; then
-                platformsJSON+=','
-              fi
-            done
-          fi
-
-          platformsJSON+=']'
-          echo "platforms=${platformsJSON}" >> "$GITHUB_OUTPUT"
+          image=${IMAGE_NAME,,}
+          echo "archive=grype-${image//\//-}-*" >> "$GITHUB_OUTPUT"
+          echo "platforms=$(jq -nc --arg p "$PLATFORMS" '$p | split(",")')" >> "$GITHUB_OUTPUT"
 
   docker:
     runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
@@ -76,13 +79,12 @@ jobs:
     permissions:
       contents: read
       packages: write
-      security-events: write
 
     steps:
       - name: Platform pair
-        run: |
-          platform=${{ matrix.platform }}
-          echo "PLATFORM_PAIR=${platform//\//-}" >> $GITHUB_ENV
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: echo "PLATFORM_PAIR=${PLATFORM//\//-}" >> "$GITHUB_ENV"
 
       - name: Lowercase image name
         id: lowercase-image
@@ -90,19 +92,19 @@ jobs:
         env:
           IMG: ${{ inputs.image-name }}
 
-      - name: image name for digest
-        run: |
-          image=${{ steps.lowercase-image.outputs.IMAGE }}
-          echo "IMAGE_SLUG=${image//\//-}" >> $GITHUB_ENV
+      - name: Image name for artifacts
+        env:
+          IMAGE: ${{ steps.lowercase-image.outputs.IMAGE }}
+        run: echo "IMAGE_SLUG=${IMAGE//\//-}" >> "$GITHUB_ENV"
 
       - name: Delete huge unnecessary tools folder
         run: rm -rf /opt/hostedtoolcache
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
       - name: Log in to the Container registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -110,12 +112,12 @@ jobs:
 
       - name: Set up QEMU
         if: ${{ matrix.platform != 'linux/arm64' }}
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
         with:
           image: mirror.gcr.io/tonistiigi/binfmt:latest
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
           buildkitd-config-inline: |
@@ -124,12 +126,12 @@ jobs:
 
       - name: Extract metadata (tags, labels) for Docker
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ghcr.io/${{ steps.lowercase-image.outputs.IMAGE }}
 
       - name: Build Docker image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@ee4ca427a2f43b6a16632044ca514c076267da23 # v6.19.0
         id: docker_build
         with:
           context: ${{ inputs.context }}
@@ -146,18 +148,30 @@ jobs:
           build-args: |
             ${{ inputs.build-args }}
             ${{ secrets.build-args }}
-          outputs: type=image,"name=ghcr.io/${{ steps.lowercase-image.outputs.IMAGE }}",push-by-digest=${{ inputs.push }},name-canonical=true,push=${{ inputs.push }}${{ inputs.layer-compression == 'zstd' && ',oci-mediatypes=true,compression=zstd,compression-level=19,force-compression=true' || '' }}
+          outputs: ${{ inputs.push != 'true' && (inputs.scan || inputs.trivy) == 'true' && format('type=oci,dest={0}/image.tar', runner.temp) || format('type=image,name=ghcr.io/{0},push-by-digest={1},name-canonical=true,push={1}{2}', steps.lowercase-image.outputs.IMAGE, inputs.push, inputs.layer-compression == 'zstd' && ',oci-mediatypes=true,compression=zstd,compression-level=19,force-compression=true' || '') }}
+
+      - name: Upload unpublished image for scanning
+        if: inputs.push != 'true' && (inputs.scan || inputs.trivy) == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: grype-${{ env.IMAGE_SLUG }}-${{ env.PLATFORM_PAIR }}
+          path: ${{ runner.temp }}/image.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
 
       - name: Export digest
+        if: inputs.push == 'true'
+        env:
+          DIGEST: ${{ steps.docker_build.outputs.digest }}
         run: |
-          mkdir -p ${{ runner.temp }}/digests
-          digest="${{ steps.docker_build.outputs.digest }}"
-          touch "${{ runner.temp }}/digests/${digest#sha256:}"
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
 
       - name: Upload digest
-        uses: actions/upload-artifact@v4
+        if: inputs.push == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          # Remove */ from matrix.platform
           name: digests---${{ env.IMAGE_SLUG }}---${{ env.PLATFORM_PAIR }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
@@ -169,7 +183,8 @@ jobs:
     needs: [docker]
     permissions:
       packages: write
-      security-events: write
+    outputs:
+      image: ${{ steps.manifest.outputs.image }}
 
     steps:
       - name: Lowercase image name
@@ -178,49 +193,50 @@ jobs:
         env:
           IMG: ${{ inputs.image-name }}
 
-      - name: image name for digest
-        run: |
-          image=${{ steps.lowercase-image.outputs.IMAGE }}
-          echo "IMAGE_SLUG=${image//\//-}" >> $GITHUB_ENV
+      - name: Image name for artifacts
+        env:
+          IMAGE: ${{ steps.lowercase-image.outputs.IMAGE }}
+        run: echo "IMAGE_SLUG=${IMAGE//\//-}" >> "$GITHUB_ENV"
 
       - name: Download digests
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: ${{ runner.temp }}/digests
           pattern: digests---${{ env.IMAGE_SLUG }}---*
           merge-multiple: true
 
       - name: Log in to the Container registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
 
       - name: Get version artifact
         if: inputs.version == '' && inputs.version-from-artifact != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ${{ inputs.version-from-artifact }}
-          path: /tmp
+          path: ${{ runner.temp }}/version
 
       - name: Determine version
         id: version
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          if [ -f /tmp/version ]; then
-            echo "version=$(cat /tmp/version)" >> $GITHUB_OUTPUT
-          else
-            echo "version=${{ inputs.version }}" >> $GITHUB_OUTPUT
+          if [[ -f "$RUNNER_TEMP/version/version" ]]; then
+            VERSION=$(cat "$RUNNER_TEMP/version/version")
           fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Extract metadata (tags, labels) for Docker
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ghcr.io/${{ steps.lowercase-image.outputs.IMAGE }}
           tags: |
@@ -243,22 +259,42 @@ jobs:
             type=semver,pattern={{major}}.{{minor}},event=tag,enable=${{ steps.version.outputs.version == '' }}
 
       - name: Create manifest list and push
+        id: manifest
         working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ghcr.io/${{ steps.lowercase-image.outputs.IMAGE }}
         run: |
-          docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") $(printf 'ghcr.io/${{ steps.lowercase-image.outputs.IMAGE }}@sha256:%s ' *)
+          tag_lines=$(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          mapfile -t tags <<< "$tag_lines"
+          tag_args=()
+          for tag in "${tags[@]}"; do
+            tag_args+=(-t "$tag")
+          done
+          sources=()
+          for digest in *; do
+            sources+=("$IMAGE@sha256:$digest")
+          done
+          docker buildx imagetools create --metadata-file "$RUNNER_TEMP/manifest.json" "${tag_args[@]}" "${sources[@]}"
+          digest=$(jq -er '."containerimage.descriptor".digest' "$RUNNER_TEMP/manifest.json")
+          echo "image=$IMAGE@$digest" >> "$GITHUB_OUTPUT"
 
-      - name: Run Trivy vulnerability scanner
-        if: inputs.push == 'true' && inputs.trivy == 'true'
-        uses: aquasecurity/trivy-action@0.35.0
-        with:
-          image-ref: ghcr.io/${{ steps.lowercase-image.outputs.IMAGE }}:${{ steps.meta.outputs.version }}
-          format: 'sarif'
-          ignore-unfixed: true
-          output: 'trivy-results.sarif'
+  grype-dir:
+    if: (inputs.scan || inputs.trivy) == 'true'
+    uses: ./.github/workflows/grype-scan.yaml
+    with:
+      fail-on: ${{ inputs.fail-on }}
+      security-category: ${{ inputs.security-category || inputs.image-name }}
 
-      - name: Upload Trivy scan results to GitHub Security tab
-        if: inputs.push == 'true' && inputs.trivy == 'true'
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: 'trivy-results.sarif'
-          category: ${{ inputs.security-category }}
+  grype-image:
+    needs: [matrix, docker, merge-and-analyze]
+    if: >-
+      !cancelled() && (inputs.scan || inputs.trivy) == 'true' && needs.docker.result == 'success' &&
+      (inputs.push != 'true' || needs.merge-and-analyze.result == 'success')
+    uses: ./.github/workflows/grype-scan.yaml
+    with:
+      image: ${{ needs.merge-and-analyze.outputs.image }}
+      archive-artifact: ${{ inputs.push != 'true' && needs.matrix.outputs.archive || '' }}
+      platforms: ${{ inputs.push == 'true' && inputs.platforms || '' }}
+      scan-dir: false
+      fail-on: ${{ inputs.fail-on }}
+      security-category: ${{ inputs.security-category || inputs.image-name }}

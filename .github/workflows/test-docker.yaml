@@ -12,7 +12,7 @@ jobs:
   docker:
     uses: ./.github/workflows/docker-ci.yaml
     with:
-      push: 'false'
+      push: ${{ 'false' }}
       dockerfile: Dockerfile.test
       build-args: TEST_ARG=not
       context: test/docker

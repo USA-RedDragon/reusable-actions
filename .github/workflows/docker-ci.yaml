@@ -30,10 +30,17 @@ on:
         type: string
         description: Platforms to build
         default: linux/amd64,linux/arm64
+      scan:
+        type: string
+        description: Run Grype on repository and image (overrides the trivy alias)
       trivy:
         type: string
-        description: Run Trivy vulnerability scanner
+        description: Deprecated alias for scan
         default: 'true'
+      fail-on:
+        type: string
+        description: Minimum fixable vulnerability severity that fails CI
+        default: critical
       build-args:
         type: string
         description: Docker build args
@@ -59,11 +66,13 @@ on:
 
 jobs:
   docker-runners:
-    uses: USA-RedDragon/reusable-actions/.github/workflows/docker-runners.yaml@v2.0.37
+    uses: ./.github/workflows/docker-runners.yaml
     if: ${{ inputs.qemu-arm64 == false }}
     with:
       image-name: ${{ inputs.image-name }}
       security-category: ${{ inputs.security-category }}
+      scan: ${{ inputs.scan || inputs.trivy }}
+      fail-on: ${{ inputs.fail-on }}
       push: ${{ inputs.push }}
       dockerfile: ${{ inputs.dockerfile }}
       context: ${{ inputs.context }}
@@ -76,13 +85,14 @@ jobs:
       secrets: ${{ secrets.secrets }}
       build-args: ${{ secrets.build-args }}
 
-
   docker-qemu:
-    uses: USA-RedDragon/reusable-actions/.github/workflows/docker-qemu.yaml@v2.0.37
+    uses: ./.github/workflows/docker-qemu.yaml
     if: ${{ inputs.qemu-arm64 == true }}
     with:
       image-name: ${{ inputs.image-name }}
       security-category: ${{ inputs.security-category }}
+      scan: ${{ inputs.scan || inputs.trivy }}
+      fail-on: ${{ inputs.fail-on }}
       push: ${{ inputs.push }}
       dockerfile: ${{ inputs.dockerfile }}
       context: ${{ inputs.context }}
