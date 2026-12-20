@@ -1,0 +1,32 @@
+name: Grype
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        type: string
+        description: Optional registry image reference, preferably by digest
+      platforms:
+        type: string
+        description: Comma-separated platforms for an image index
+      fail-on:
+        type: string
+        description: Minimum fixable vulnerability severity that fails CI
+        default: critical
+      security-category:
+        type: string
+        description: SARIF category prefix
+        default: grype
+
+jobs:
+  grype:
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+    uses: ./.github/workflows/grype-scan.yaml
+    with:
+      image: ${{ inputs.image }}
+      platforms: ${{ inputs.platforms }}
+      fail-on: ${{ inputs.fail-on }}
+      security-category: ${{ inputs.security-category }}

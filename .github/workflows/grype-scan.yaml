@@ -1,0 +1,182 @@
+name: Grype scan
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        type: string
+      platforms:
+        type: string
+      images:
+        type: string
+        description: JSON list of registry image references and optional platforms
+        default: '[]'
+      archive-artifact:
+        type: string
+        description: Image archive artifact name or pattern
+      scan-dir:
+        type: boolean
+        default: true
+      fail-on:
+        type: string
+        default: critical
+      security-category:
+        type: string
+        default: grype
+      docker-hub-username:
+        type: string
+    secrets:
+      registry-token:
+        required: false
+      docker-hub-password:
+        required: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GRYPE_IMAGE: ghcr.io/anchore/grype:v0.124.0@sha256:4a04a5aa499cf7b31034a7a64adc098d642ab35b76535db878503dfacf8e9a77
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare Grype directories
+        run: |
+          for name in GRYPE_DB REPORT_DIR ARCHIVE_DIR DOCKER_CONFIG; do
+            path="$RUNNER_TEMP/${name,,}"
+            mkdir -p "$path"
+            echo "$name=$path" >> "$GITHUB_ENV"
+          done
+
+      - name: Download image archives
+        if: inputs.archive-artifact != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: ${{ inputs.archive-artifact }}
+          path: ${{ env.ARCHIVE_DIR }}
+
+      - name: Log in to GHCR
+        if: (inputs.image != '' || inputs.images != '[]') && github.event_name != 'pull_request'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.registry-token || github.token }}
+
+      - name: Log in to Docker Hub
+        if: inputs.docker-hub-username != ''
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          username: ${{ inputs.docker-hub-username }}
+          password: ${{ secrets.docker-hub-password }}
+
+      - name: Scan for fixable vulnerabilities
+        id: grype
+        shell: bash
+        env:
+          SCAN_DIR: ${{ inputs.scan-dir }}
+          IMAGE: ${{ inputs.image }}
+          IMAGES: ${{ inputs.images }}
+          PLATFORMS: ${{ inputs.platforms }}
+          ARCHIVE_ARTIFACT: ${{ inputs.archive-artifact }}
+          FAIL_ON: ${{ inputs.fail-on }}
+          SECURITY_CATEGORY: ${{ inputs.security-category }}
+        run: |
+          status=0
+          SECURITY_CATEGORY=${SECURITY_CATEGORY//[^a-zA-Z0-9._-]/-}
+          scan() {
+            local target=$1 category=$2 platform=${3:-} rc=0
+            local args=() report="$REPORT_DIR/$category"
+            if [[ -n "$platform" ]]; then
+              args+=(--platform "$platform")
+            fi
+            docker run --rm --user "$(id -u):$(id -g)" \
+              -e GRYPE_DB_CACHE_DIR=/db -e TMPDIR=/db -e DOCKER_CONFIG=/docker \
+              -v "$PWD:/workspace:ro" -v "$GRYPE_DB:/db" -v "$REPORT_DIR:/reports" \
+              -v "$ARCHIVE_DIR:/archives:ro" -v "$DOCKER_CONFIG:/docker:ro" \
+              -w /workspace "$GRYPE_IMAGE" "$target" --only-fixed --fail-on "$FAIL_ON" \
+              -o "sarif=/reports/$category.sarif" -o "json=/reports/$category.json" \
+              "${args[@]}" || rc=$?
+            if [[ -s "$report.sarif" ]]; then
+              jq --arg category "$SECURITY_CATEGORY-$category/" \
+                '.runs[].automationDetails.id = $category' "$report.sarif" > "$report.upload.json"
+            fi
+            if [[ -s "$report.json" ]]; then
+              jq -r --arg label "$category" '
+                "### \($label): \(.matches | length) fixable matches",
+                (.matches[] | select(.vulnerability.severity == "Critical" or .vulnerability.severity == "High") |
+                  "- \(.vulnerability.severity) \(.vulnerability.id): \(.artifact.name) \(.artifact.version) (fix: \(.vulnerability.fix.versions | join(", ")))")
+              ' "$report.json" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            if (( rc != 0 )); then
+              status=$rc
+              echo "::error::Grype $category exited $rc"
+            fi
+          }
+
+          if [[ "$SCAN_DIR" == true ]]; then
+            scan dir:. dir
+          fi
+
+          IFS=, read -r -a platforms <<< "$PLATFORMS"
+          if (( ${#platforms[@]} == 0 )); then
+            platforms=('')
+          fi
+          if [[ -n "$IMAGE" ]]; then
+            for platform in "${platforms[@]}"; do
+              scan "registry:$IMAGE" "image${platform:+-${platform//\//-}}" "$platform"
+            done
+          fi
+
+          if [[ -n "$ARCHIVE_ARTIFACT" ]]; then
+            shopt -s nullglob
+            archives=("$ARCHIVE_DIR"/*/image.tar)
+            if (( ${#archives[@]} == 0 )); then
+              echo '::error::No built image archives were downloaded'
+              status=1
+            fi
+            for archive in "${archives[@]}"; do
+              relative=${archive#"$ARCHIVE_DIR/"}
+              for platform in "${platforms[@]}"; do
+                label="${platform//\//-}"
+                if [[ "$ARCHIVE_ARTIFACT" == *'*'* ]]; then
+                  label=${relative%/image.tar}
+                  label=${label#"${ARCHIVE_ARTIFACT%\*}"}
+                fi
+                scan "oci-archive:/archives/$relative" "image${label:+-$label}" "$platform"
+              done
+            done
+          fi
+
+          rows=$(jq -r '.[] | [.image, (.platform // ""), .category] | @tsv' <<< "$IMAGES")
+          if [[ -n "$rows" ]]; then
+            while IFS= read -r row; do
+              image=$(cut -f1 <<< "$row")
+              platform=$(cut -f2 <<< "$row")
+              category=$(cut -f3 <<< "$row")
+              scan "registry:$image" "release-${category//[^a-zA-Z0-9._-]/-}" "$platform"
+            done <<< "$rows"
+          fi
+
+          shopt -s nullglob
+          reports=("$REPORT_DIR"/*.upload.json)
+          if (( ${#reports[@]} > 0 )); then
+            jq -s '.[0] + {runs: [.[].runs[]]}' "${reports[@]}" > "$REPORT_DIR/grype.sarif"
+            echo 'sarif=true' >> "$GITHUB_OUTPUT"
+          fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Grype results to GitHub Security
+        if: ${{ !cancelled() && steps.grype.outputs.sarif == 'true' }}
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: ${{ env.REPORT_DIR }}/grype.sarif
+
+      - name: Enforce Grype policy
+        if: ${{ !cancelled() && steps.grype.outputs.status != '0' }}
+        env:
+          SCAN_STATUS: ${{ steps.grype.outputs.status }}
+        run: exit "${SCAN_STATUS:-1}"
