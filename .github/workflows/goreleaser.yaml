@@ -119,7 +119,7 @@ jobs:
                   repo: $repo,
                   digest: .extra.Digest,
                   platform: (if .goarch then ((.goos // "linux") + "/" + .goarch +
-                    (if .goarm then "/v" + .goarm else "" end)) else "" end)
+                    (if .goarch == "arm" and .goarm then "/v" + .goarm else "" end)) else "" end)
                 }
             ] | unique_by(.repo, .digest) | .[]
           ' "$DIST/artifacts.json")
